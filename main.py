@@ -1,68 +1,289 @@
 #!/usr/bin/env python3
 """Wordless picture: Santa's reindeer caught napping, harness half on,
-sleigh waiting behind. Drawn with Pillow at 2x, downscaled to 1024."""
+sleigh waiting behind.
+
+Pure Python standard library only (no third-party imaging library):
+a small scanline rasterizer draws the scene into a 2048x2048 RGB
+framebuffer, box-downsamples it to 1024x1024, and encodes the PNG
+by hand (IHDR / IDAT / IEND with zlib + crc32).
+"""
 import math
 import os
 import random
+import struct
+import zlib
 
-from PIL import Image, ImageDraw, ImageFilter
+SS = 2                      # supersample factor
+IMG = 1024                  # final image size
+W = IMG * SS                # framebuffer size
+fb = bytearray(W * W * 3)   # RGB framebuffer
 
-S = 2                      # supersample factor
-W = 1024 * S
-img = Image.new("RGB", (W, W), (16, 32, 78))
-d = ImageDraw.Draw(img, "RGBA")
-
-
-def sc(v):
-    return v * S
+# ------------------------------------------------------------ span fill
+_tables = {}
 
 
-def box(x0, y0, x1, y1):
-    return [sc(x0), sc(y0), sc(x1), sc(y1)]
+def _blend_tables(color, alpha):
+    """Per-channel 256-byte lookup tables for alpha blending `color`."""
+    key = (color, alpha)
+    tab = _tables.get(key)
+    if tab is None:
+        ia = 255 - alpha
+        tab = tuple(
+            bytes((color[i] * alpha + v * ia + 127) // 255 for v in range(256))
+            for i in range(3)
+        )
+        _tables[key] = tab
+    return tab
 
+
+def span(y, x0, x1, color):
+    """Fill framebuffer row y, columns [x0, x1), with an RGB(A) color."""
+    if y < 0 or y >= W:
+        return
+    if x0 < 0:
+        x0 = 0
+    if x1 > W:
+        x1 = W
+    if x1 <= x0:
+        return
+    s = (y * W + x0) * 3
+    e = s + (x1 - x0) * 3
+    alpha = color[3] if len(color) > 3 else 255
+    if alpha >= 255:
+        fb[s:e] = bytes(color[:3]) * (x1 - x0)
+    elif alpha > 0:
+        seg = bytes(fb[s:e])
+        tr, tg, tb = _blend_tables(color[:3], alpha)
+        fb[s:e:3] = seg[0::3].translate(tr)
+        fb[s + 1:e:3] = seg[1::3].translate(tg)
+        fb[s + 2:e:3] = seg[2::3].translate(tb)
+
+
+def _row_interval(y, cx, cy, rx, ry):
+    """x-interval of an axis-aligned ellipse on framebuffer row y."""
+    dy = (y + 0.5 - cy) / ry
+    if dy <= -1.0 or dy >= 1.0:
+        return None
+    dx = rx * math.sqrt(1.0 - dy * dy)
+    return int(math.ceil(cx - dx)), int(math.floor(cx + dx)) + 1
+
+
+# ------------------------------------------------------------ primitives
+# All public helpers take coordinates in the 1024x1024 scene space and
+# scale internally by SS.
 
 def ell(x0, y0, x1, y1, fill, outline=None, width=1):
-    d.ellipse(box(x0, y0, x1, y1), fill=fill, outline=outline,
-              width=int(sc(width)) if outline else 1)
+    cx, cy = (x0 + x1) * SS / 2.0, (y0 + y1) * SS / 2.0
+    rx, ry = (x1 - x0) * SS / 2.0, (y1 - y0) * SS / 2.0
+    if outline is not None and fill is None:
+        _ell_ring(cx, cy, rx, ry, width * SS, outline)
+        return
+    if outline is not None:
+        _ell_fill(cx, cy, rx, ry, outline)
+        w = width * SS
+        _ell_fill(cx, cy, max(rx - w, 0.5), max(ry - w, 0.5), fill)
+    elif fill is not None:
+        _ell_fill(cx, cy, rx, ry, fill)
+
+
+def _ell_fill(cx, cy, rx, ry, color):
+    y0 = max(0, int(math.floor(cy - ry)))
+    y1 = min(W - 1, int(math.ceil(cy + ry)))
+    for y in range(y0, y1 + 1):
+        iv = _row_interval(y, cx, cy, rx, ry)
+        if iv:
+            span(y, iv[0], iv[1], color)
+
+
+def _ell_ring(cx, cy, rx, ry, w, color):
+    y0 = max(0, int(math.floor(cy - ry)))
+    y1 = min(W - 1, int(math.ceil(cy + ry)))
+    for y in range(y0, y1 + 1):
+        outer = _row_interval(y, cx, cy, rx, ry)
+        if not outer:
+            continue
+        inner = _row_interval(y, cx, cy, max(rx - w, 0.5), max(ry - w, 0.5))
+        if inner and inner[0] > outer[0]:
+            span(y, outer[0], inner[0], color)
+            span(y, inner[1], outer[1], color)
+        else:
+            span(y, outer[0], outer[1], color)
 
 
 def circle(cx, cy, r, fill, outline=None, width=1):
     ell(cx - r, cy - r, cx + r, cy + r, fill, outline, width)
 
 
+def rot_ell(cx, cy, w, h, angle, fill, outline=None, width=3):
+    """Ellipse of size w x h rotated by `angle` degrees.
+
+    Positive angle rotates counter-clockwise as seen on screen
+    (matching the original composition's convention).
+    """
+    a, b = w * SS / 2.0, h * SS / 2.0
+    cx, cy = cx * SS, cy * SS
+    th = math.radians(-angle)          # screen y grows downward
+    ct, st = math.cos(th), math.sin(th)
+    if outline is not None and fill is None:
+        _rot_ell_ring(cx, cy, a, b, ct, st, width * SS, outline)
+        return
+    if outline is not None:
+        _rot_ell_fill(cx, cy, a, b, ct, st, outline)
+        wd = width * SS
+        _rot_ell_fill(cx, cy, max(a - wd, 0.5), max(b - wd, 0.5), ct, st, fill)
+    elif fill is not None:
+        _rot_ell_fill(cx, cy, a, b, ct, st, fill)
+
+
+def _rot_interval(y, cx, cy, a, b, ct, st):
+    """x-interval where row y crosses a rotated ellipse.
+
+    Solves ((dx*ct + dy*st)/a)^2 + ((-dx*st + dy*ct)/b)^2 <= 1
+    as a quadratic in dx = x - cx.
+    """
+    dy = y + 0.5 - cy
+    ia2, ib2 = 1.0 / (a * a), 1.0 / (b * b)
+    qa = ct * ct * ia2 + st * st * ib2
+    qb = 2.0 * dy * ct * st * (ia2 - ib2)
+    qc = dy * dy * (st * st * ia2 + ct * ct * ib2) - 1.0
+    disc = qb * qb - 4.0 * qa * qc
+    if disc < 0.0:
+        return None
+    root = math.sqrt(disc)
+    x_lo = cx + (-qb - root) / (2.0 * qa)
+    x_hi = cx + (-qb + root) / (2.0 * qa)
+    return int(math.ceil(x_lo)), int(math.floor(x_hi)) + 1
+
+
+def _rot_ell_fill(cx, cy, a, b, ct, st, color):
+    ext = math.sqrt(a * a * st * st + b * b * ct * ct)
+    y0 = max(0, int(math.floor(cy - ext)))
+    y1 = min(W - 1, int(math.ceil(cy + ext)))
+    for y in range(y0, y1 + 1):
+        iv = _rot_interval(y, cx, cy, a, b, ct, st)
+        if iv:
+            span(y, iv[0], iv[1], color)
+
+
+def _rot_ell_ring(cx, cy, a, b, ct, st, w, color):
+    ext = math.sqrt(a * a * st * st + b * b * ct * ct)
+    y0 = max(0, int(math.floor(cy - ext)))
+    y1 = min(W - 1, int(math.ceil(cy + ext)))
+    for y in range(y0, y1 + 1):
+        outer = _rot_interval(y, cx, cy, a, b, ct, st)
+        if not outer:
+            continue
+        inner = _rot_interval(y, cx, cy, max(a - w, 0.5), max(b - w, 0.5), ct, st)
+        if inner and inner[0] > outer[0]:
+            span(y, outer[0], inner[0], color)
+            span(y, inner[1], outer[1], color)
+        else:
+            span(y, outer[0], outer[1], color)
+
+
 def poly(pts, fill, outline=None, width=1):
-    p = [(sc(x), sc(y)) for x, y in pts]
-    d.polygon(p, fill=fill)
-    if outline:
-        d.line(p + [p[0]], fill=outline, width=int(sc(width)), joint="curve")
+    p = [(x * SS, y * SS) for x, y in pts]
+    if fill is not None:
+        _poly_fill(p, fill)
+    if outline is not None:
+        line(pts + [pts[0]], outline, width)
+
+
+def _poly_fill(p, color):
+    ys = [pt[1] for pt in p]
+    y0 = max(0, int(math.floor(min(ys))))
+    y1 = min(W - 1, int(math.ceil(max(ys))))
+    n = len(p)
+    for y in range(y0, y1 + 1):
+        yc = y + 0.5
+        xs = []
+        for i in range(n):
+            x1, y1e = p[i]
+            x2, y2e = p[(i + 1) % n]
+            if (y1e <= yc < y2e) or (y2e <= yc < y1e):
+                xs.append(x1 + (yc - y1e) * (x2 - x1) / (y2e - y1e))
+        xs.sort()
+        for i in range(0, len(xs) - 1, 2):
+            span(y, int(math.ceil(xs[i])), int(math.floor(xs[i + 1])) + 1, color)
+
+
+def _stamp(cx, cy, r, color):
+    """Filled disc in framebuffer coordinates (round line caps/joins)."""
+    y0 = max(0, int(math.floor(cy - r)))
+    y1 = min(W - 1, int(math.ceil(cy + r)))
+    r2 = r * r
+    for y in range(y0, y1 + 1):
+        dy = y + 0.5 - cy
+        d2 = r2 - dy * dy
+        if d2 < 0.0:
+            continue
+        dx = math.sqrt(d2)
+        span(y, int(math.ceil(cx - dx)), int(math.floor(cx + dx)) + 1, color)
 
 
 def line(pts, fill, width=6, cap=True):
-    p = [(sc(x), sc(y)) for x, y in pts]
-    d.line(p, fill=fill, width=int(sc(width)), joint="curve")
-    if cap:
-        for x, y in (pts[0], pts[-1]):
-            circle(x, y, width / 2, fill)
+    """Thick polyline with round caps and joins, by disc stamping."""
+    r = width * SS / 2.0
+    step = max(1.5, r * 0.4)
+    p = [(x * SS, y * SS) for x, y in pts]
+    for i in range(len(p) - 1):
+        x1, y1 = p[i]
+        x2, y2 = p[i + 1]
+        dist = math.hypot(x2 - x1, y2 - y1)
+        n = max(1, int(dist / step))
+        for j in range(n + 1):
+            t = j / n
+            _stamp(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, r, fill)
+    if len(p) == 1:
+        _stamp(p[0][0], p[0][1], r, fill)
 
 
 def arc(x0, y0, x1, y1, a0, a1, fill, width=6):
-    d.arc(box(x0, y0, x1, y1), a0, a1, fill=fill, width=int(sc(width)))
+    """Elliptical arc stroke; angles in degrees clockwise from 3 o'clock."""
+    cx, cy = (x0 + x1) * SS / 2.0, (y0 + y1) * SS / 2.0
+    rx, ry = (x1 - x0) * SS / 2.0, (y1 - y0) * SS / 2.0
+    r = width * SS / 2.0
+    sweep = a1 - a0
+    steps = max(8, int(abs(sweep) / 180.0 * math.pi * max(rx, ry) / max(1.5, r * 0.4)))
+    for i in range(steps + 1):
+        th = math.radians(a0 + sweep * i / steps)
+        _stamp(cx + rx * math.cos(th), cy + ry * math.sin(th), r, fill)
 
 
 def rrect(x0, y0, x1, y1, r, fill, outline=None, width=1):
-    d.rounded_rectangle(box(x0, y0, x1, y1), radius=sc(r), fill=fill,
-                        outline=outline, width=int(sc(width)) if outline else 1)
+    if outline is not None and fill is None:
+        rrect_ring(x0, y0, x1, y1, r, width, outline)
+        return
+    if outline is not None:
+        _rrect_fill(x0, y0, x1, y1, r, outline)
+        w = width
+        _rrect_fill(x0 + w, y0 + w, x1 - w, y1 - w, max(r - w, 0), fill)
+    elif fill is not None:
+        _rrect_fill(x0, y0, x1, y1, r, fill)
 
 
-def rot_ell(cx, cy, w, h, angle, fill, outline=None, width=3):
-    """Ellipse rotated by angle degrees (counter-clockwise in image space)."""
-    pad = int(sc(max(w, h))) + 8
-    layer = Image.new("RGBA", (pad * 2, pad * 2), (0, 0, 0, 0))
-    ld = ImageDraw.Draw(layer)
-    ld.ellipse([pad - sc(w) / 2, pad - sc(h) / 2, pad + sc(w) / 2, pad + sc(h) / 2],
-               fill=fill, outline=outline, width=int(sc(width)) if outline else 1)
-    layer = layer.rotate(angle, resample=Image.BICUBIC, expand=False)
-    img.paste(layer, (int(sc(cx)) - pad, int(sc(cy)) - pad), layer)
+def _rrect_row_span(y, x0, x1, y0, y1, r):
+    """x-interval (scene coords) of a rounded rect on scene row y."""
+    if y < y0 + r:
+        dy = y0 + r - y
+    elif y > y1 - r:
+        dy = y - (y1 - r)
+    else:
+        return x0, x1
+    if dy >= r:
+        return None
+    dx = r - math.sqrt(max(r * r - dy * dy, 0.0))
+    return x0 + dx, x1 - dx
+
+
+def _rrect_fill(x0, y0, x1, y1, r, color):
+    r = min(r, (x1 - x0) / 2.0, (y1 - y0) / 2.0)
+    fy0 = max(0, int(math.floor(y0 * SS)))
+    fy1 = min(W - 1, int(math.ceil(y1 * SS)))
+    for fy in range(fy0, fy1 + 1):
+        iv = _rrect_row_span((fy + 0.5) / SS, x0, x1, y0, y1, r)
+        if iv:
+            span(fy, int(math.ceil(iv[0] * SS)), int(math.floor(iv[1] * SS)) + 1, color)
 
 
 def curve(p0, p1, p2, n=40):
@@ -84,17 +305,42 @@ def star(cx, cy, r, fill):
     poly(pts, fill)
 
 
-def crescent(cx, cy, r, fill, bg):
-    circle(cx, cy, r, fill)
-    circle(cx + r * 0.55, cy - r * 0.3, r * 0.82, bg)
+def crescent(cx, cy, r, fill, bg=None):
+    """Crescent moon: outer disc minus an offset inner disc, per row,
+    so the sky gradient shows through the bite (no bg-colour disc)."""
+    ocx, ocy, orr = cx * SS, cy * SS, r * SS
+    icx, icy, irr = (cx + r * 0.55) * SS, (cy - r * 0.3) * SS, r * 0.82 * SS
+    y0 = max(0, int(math.floor(ocy - orr)))
+    y1 = min(W - 1, int(math.ceil(ocy + orr)))
+    for y in range(y0, y1 + 1):
+        outer = _row_interval(y, ocx, ocy, orr, orr)
+        if not outer:
+            continue
+        inner = _row_interval(y, icx, icy, irr, irr)
+        if inner and inner[0] > outer[0]:
+            span(y, outer[0], inner[0], fill)
+            if inner[1] < outer[1]:
+                span(y, inner[1], outer[1], fill)
+        elif not inner:
+            span(y, outer[0], outer[1], fill)
+
+
+def glow_circle(cx, cy, r, rgb, peak_alpha):
+    """Soft radial glow: concentric translucent discs, alpha stacking
+    toward the centre, so there is no hard rim."""
+    layers = 10
+    per = max(1, int(round(peak_alpha / layers * 1.6)))
+    for i in range(layers):
+        rr = r * (1.0 - i * 0.085)
+        circle(cx, cy, rr, (rgb[0], rgb[1], rgb[2], per))
 
 
 # ---------------------------------------------------------------- sky
 top, bottom = (13, 28, 76), (62, 96, 160)
-for y in range(1024):
-    t = y / 1024
+for fy in range(W):
+    t = fy / W
     c = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
-    d.line([(0, sc(y)), (W, sc(y) + S)], fill=c, width=S + 1)
+    span(fy, 0, W, c)
 
 rng = random.Random(20251224)
 for _ in range(150):
@@ -106,8 +352,7 @@ for x, y, r in [(90, 300, 13), (520, 110, 15), (700, 210, 11), (950, 90, 14),
     star(x, y, r, (255, 240, 180))
 
 # moon with warm halo, upper left
-for r, a in [(104, 36)]:
-    circle(150, 145, r, (255, 236, 170, a))
+glow_circle(150, 145, 118, (255, 236, 170), 40)
 circle(150, 145, 82, (252, 238, 192))
 circle(118, 118, 15, (238, 220, 168))
 circle(178, 168, 11, (238, 220, 168))
@@ -187,8 +432,7 @@ ell(600, 738, 1000, 782, (205, 224, 246, 120))
 # grounded with a contact shadow and a little snow banked at its base
 # so it reads as an object in the scene, not a floating icon
 ell(838, 916, 940, 946, (168, 196, 232, 170))
-for r, a in [(64, 22), (44, 34)]:
-    circle(888, 880, r, (255, 196, 80, a))
+glow_circle(888, 880, 72, (255, 196, 80), 42)
 arc(868, 818, 908, 858, 180, 360, (90, 60, 30), 6)
 rrect(862, 838, 914, 924, 10, (70, 48, 34), (46, 30, 20), 4)
 rrect(871, 849, 905, 913, 8, (255, 206, 96))
@@ -198,7 +442,6 @@ ell(850, 912, 928, 940, (244, 248, 254, 220))
 
 # loose rein: one line sagging from sleigh prow down toward the reindeer
 line(curve((640, 600), (560, 700), (470, 668)), (120, 66, 36), 8)
-# second rein dropped, coiled on the snow
 
 # ------------------------------------------- gift used as a pillow
 rrect(150, 700, 400, 838, 16, (52, 96, 178), (34, 66, 128), 5)
@@ -282,8 +525,7 @@ rot_ell(330, 588, 300, 262, -12, BROWN, OUT, 6)
 # cream muzzle, low and squished against the pillow
 rot_ell(238, 664, 190, 132, -14, CREAM, OUT, 5)
 # glowing red nose
-for r, a in [(64, 34), (46, 52)]:
-    circle(168, 636, r, (255, 90, 80, a))
+glow_circle(168, 636, 70, (255, 90, 80), 60)
 circle(168, 636, 33, (226, 40, 48), (150, 24, 32), 4)
 circle(156, 622, 10, (255, 196, 190))
 # closed eye: happy downward curve with lashes
@@ -317,8 +559,29 @@ for x, y in [(548, 646), (566, 716), (556, 786)]:
 line(curve((470, 600), (600, 760), (712, 806)), RED, 26)
 arc(676, 770, 776, 858, 0, 360, RED, 15)
 arc(676, 770, 776, 858, 0, 360, GOLD, 4)
-# open buckle hanging empty at the end of the slipped strap
-rrect(592, 742, 640, 788, 8, None, GOLD, 9)
+# open buckle hanging empty at the end of the slipped strap:
+# drawn as a true ring (outer rounded rect minus inner rounded rect)
+def rrect_ring(x0, y0, x1, y1, r, w, color):
+    fy0 = max(0, int(math.floor(y0 * SS)))
+    fy1 = min(W - 1, int(math.ceil(y1 * SS)))
+    for fy in range(fy0, fy1 + 1):
+        y = (fy + 0.5) / SS
+        outer = _rrect_row_span(y, x0, x1, y0, y1, r)
+        if not outer:
+            continue
+        inner = _rrect_row_span(y, x0 + w, x1 - w, y0 + w, y1 - w,
+                                max(r - w, 0))
+        if inner and inner[0] > outer[0]:
+            span(fy, int(math.ceil(outer[0] * SS)),
+                 int(math.floor(inner[0] * SS)) + 1, color)
+            span(fy, int(math.ceil(inner[1] * SS)),
+                 int(math.floor(outer[1] * SS)) + 1, color)
+        else:
+            span(fy, int(math.ceil(outer[0] * SS)),
+                 int(math.floor(outer[1] * SS)) + 1, color)
+
+
+rrect_ring(592, 742, 640, 788, 8, 9, GOLD)
 line([(616, 742), (616, 788)], GOLD, 7)
 # one bell muffled in a fallen scarf on the snow
 circle(566, 862, 18, GOLD, (190, 140, 40), 3)
@@ -361,17 +624,62 @@ for _ in range(110):
     x, y = rng2.uniform(0, 1024), rng2.uniform(0, 1024)
     r = rng2.uniform(2.0, 5.2)
     circle(x, y, r, (255, 255, 255, rng2.randint(90, 220)))
-# snow caps settled on body, sleigh and pillow
+
+# warm vignette glow low in the frame: concentric translucent ellipses
+# (cumulative alpha peaks at the centre, fading to the rim)
+for i in range(16):
+    s = 1.0 - i * 0.045
+    cx, cy = 550, 840
+    ell(cx - 430 * s, cy - 280 * s, cx + 430 * s, cy + 280 * s,
+        (255, 180, 90, 3))
+
+# ------------------------------------------------- downsample + encode
+def downsample():
+    """Box-downsample the 2048 framebuffer to 1024x1024 RGB bytes."""
+    out = bytearray(IMG * IMG * 3)
+    row = W * 3
+    for y in range(IMG):
+        r0 = (2 * y) * row
+        r1 = r0 + row
+        o = y * IMG * 3
+        for x in range(IMG):
+            i = x * 6
+            j = o + x * 3
+            out[j] = (fb[r0 + i] + fb[r0 + i + 3] +
+                      fb[r1 + i] + fb[r1 + i + 3] + 2) >> 2
+            out[j + 1] = (fb[r0 + i + 1] + fb[r0 + i + 4] +
+                          fb[r1 + i + 1] + fb[r1 + i + 4] + 2) >> 2
+            out[j + 2] = (fb[r0 + i + 2] + fb[r0 + i + 5] +
+                          fb[r1 + i + 2] + fb[r1 + i + 5] + 2) >> 2
+    return bytes(out)
 
 
-# warm vignette glow low in the frame
-glow = Image.new("RGBA", (W, W), (0, 0, 0, 0))
-gd = ImageDraw.Draw(glow)
-gd.ellipse(box(120, 560, 980, 1120), fill=(255, 180, 90, 42))
-glow = glow.filter(ImageFilter.GaussianBlur(sc(60)))
-img.paste(Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB"), (0, 0))
+def png_bytes(rgb, size):
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
 
-out = img.resize((1024, 1024), Image.LANCZOS)
-os.makedirs("/output", exist_ok=True)
-out.save("/output/entry.png", optimize=True)
-print("wrote /output/entry.png", out.size)
+    stride = size * 3
+    raw = bytearray()
+    for y in range(size):
+        raw.append(0)                       # filter type: None
+        raw += rgb[y * stride:(y + 1) * stride]
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" +
+            chunk(b"IHDR", ihdr) +
+            chunk(b"IDAT", zlib.compress(bytes(raw), 9)) +
+            chunk(b"IEND", b""))
+
+
+def main():
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "entry.png")
+    data = png_bytes(downsample(), IMG)
+    with open(path, "wb") as f:
+        f.write(data)
+    print("wrote", path, IMG, "x", IMG, len(data), "bytes")
+
+
+if __name__ == "__main__":
+    main()
